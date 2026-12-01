@@ -1,6 +1,6 @@
 /*
- * MTC Proxy — Ultra-Fast Pure C Local SOCKS5 -> HTTP CONNECT Bridge (v2 Max-Speed)
- * - Linux Kernel Zero-Copy splice() relay (no userspace packet copy!)
+ * MTC Proxy — Ultra-Fast Pure C Local SOCKS5 -> HTTP CONNECT Bridge (v3 Stable Max-Speed)
+ * - Clean 64KB poll() + recv()/send() bidirectional relay (zero splice() EAGAIN/SELinux drops!)
  * - 512KB SO_RCVBUF / SO_SNDBUF + TCP_NODELAY + TCP_QUICKACK
  * - Instant SOCKS5 UDP_ASSOCIATE rejection (eliminates 1-3s QUIC/UDP 443 hang on HTTP proxies)
  * - RLIMIT_NOFILE raised to 65535
@@ -30,7 +30,7 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#define SPLICE_CHUNK (131072)
+#define RELAY_BUF_SIZE (65536)
 #define SOCK_BUF_SIZE (524288)
 
 static volatile int g_running = 0;
@@ -39,6 +39,14 @@ static pthread_t g_accept_thread;
 static char g_up_host[256] = {0};
 static int g_up_port = 0;
 static char g_auth_b64[512] = {0};
+
+static void set_socket_timeout(int fd, int sec) {
+    struct timeval tv;
+    tv.tv_sec = sec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
 
 static void tune_socket(int fd) {
     int one = 1;
@@ -49,11 +57,7 @@ static void tune_socket(int fd) {
     int buf = SOCK_BUF_SIZE;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
-    struct timeval tv;
-    tv.tv_sec = 30;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    set_socket_timeout(fd, 15);
 }
 
 static void base64_encode(const unsigned char *in, size_t len, char *out, size_t out_max) {
@@ -77,6 +81,7 @@ static int read_exact(int fd, uint8_t *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = recv(fd, buf + got, n - got, 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         got += (size_t)r;
     }
@@ -87,6 +92,7 @@ static int write_all(int fd, const uint8_t *buf, size_t n) {
     size_t sent = 0;
     while (sent < n) {
         ssize_t w = send(fd, buf + sent, n - sent, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         sent += (size_t)w;
     }
@@ -118,37 +124,13 @@ static int connect_upstream(void) {
     return fd;
 }
 
-static int splice_once(int in_fd, int out_fd, int pipefd[2]) {
-    ssize_t n = splice(in_fd, NULL, pipefd[1], NULL, SPLICE_CHUNK, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-    if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 1;
-        return -1;
-    }
-    ssize_t remaining = n;
-    while (remaining > 0) {
-        ssize_t w = splice(pipefd[0], NULL, out_fd, NULL, (size_t)remaining, SPLICE_F_MOVE);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            return -1;
-        }
-        remaining -= w;
-    }
-    return 0;
-}
+static void relay_loop(int cfd, int ufd) {
+    uint8_t *buf = (uint8_t *)malloc(RELAY_BUF_SIZE);
+    if (!buf) return;
 
-static void relay_loop_zero_copy(int cfd, int ufd) {
-    int p_c2u[2] = {-1, -1};
-    int p_u2c[2] = {-1, -1};
-    int use_splice = (pipe2(p_c2u, O_NONBLOCK) == 0 && pipe2(p_u2c, O_NONBLOCK) == 0);
-    if (use_splice) {
-#ifdef F_SETPIPE_SZ
-        fcntl(p_c2u[0], F_SETPIPE_SZ, 262144);
-        fcntl(p_u2c[0], F_SETPIPE_SZ, 262144);
-#endif
-    }
-
-    uint8_t *fallback_buf = use_splice ? NULL : (uint8_t *)malloc(65536);
-    if (!use_splice && !fallback_buf) goto cleanup;
+    /* Clear short handshake timeouts; poll() manages idle timeout cleanly */
+    set_socket_timeout(cfd, 0);
+    set_socket_timeout(ufd, 0);
 
     struct pollfd pfds[2];
     pfds[0].fd = cfd;
@@ -157,33 +139,36 @@ static void relay_loop_zero_copy(int cfd, int ufd) {
     pfds[1].events = POLLIN;
 
     while (g_running) {
-        int rc = poll(pfds, 2, 30000);
-        if (rc <= 0) break;
+        int rc = poll(pfds, 2, 120000);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) break; /* 2-minute idle timeout */
 
         if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
-            if (use_splice) {
-                if (splice_once(cfd, ufd, p_c2u) < 0) break;
-            } else {
-                ssize_t n = recv(cfd, fallback_buf, 65536, 0);
-                if (n <= 0 || write_all(ufd, fallback_buf, (size_t)n) < 0) break;
+            ssize_t n = recv(cfd, buf, RELAY_BUF_SIZE, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                /* transient */
+            } else if (n <= 0) {
+                break;
+            } else if (write_all(ufd, buf, (size_t)n) < 0) {
+                break;
             }
         }
         if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
-            if (use_splice) {
-                if (splice_once(ufd, cfd, p_u2c) < 0) break;
-            } else {
-                ssize_t n = recv(ufd, fallback_buf, 65536, 0);
-                if (n <= 0 || write_all(cfd, fallback_buf, (size_t)n) < 0) break;
+            ssize_t n = recv(ufd, buf, RELAY_BUF_SIZE, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                /* transient */
+            } else if (n <= 0) {
+                break;
+            } else if (write_all(cfd, buf, (size_t)n) < 0) {
+                break;
             }
         }
     }
 
-cleanup:
-    if (fallback_buf) free(fallback_buf);
-    if (p_c2u[0] >= 0) close(p_c2u[0]);
-    if (p_c2u[1] >= 0) close(p_c2u[1]);
-    if (p_u2c[0] >= 0) close(p_u2c[0]);
-    if (p_u2c[1] >= 0) close(p_u2c[1]);
+    free(buf);
 }
 
 static void *client_worker(void *arg) {
@@ -264,6 +249,7 @@ static void *client_worker(void *arg) {
     int header_done = 0;
     while (rpos + 1 < sizeof(resp)) {
         ssize_t r = recv(ufd, resp + rpos, 1, 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         rpos += 1;
         resp[rpos] = '\0';
@@ -272,17 +258,17 @@ static void *client_worker(void *arg) {
             break;
         }
     }
-    if (!header_done || (strstr(resp, " 200") == NULL && strstr(resp, " 20") == NULL)) {
+    if (!header_done || strstr(resp, " 200") == NULL) {
         uint8_t fail_rep[10] = {0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
         write_all(cfd, fail_rep, 10);
         goto done;
     }
 
-    /* 5. SOCKS5 Success & Linux Kernel Zero-Copy splice() Relay */
+    /* 5. SOCKS5 Success & Fast 64KB Bidirectional Relay */
     uint8_t ok_rep[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
     if (write_all(cfd, ok_rep, 10) < 0) goto done;
 
-    relay_loop_zero_copy(cfd, ufd);
+    relay_loop(cfd, ufd);
 
 done:
     if (ufd >= 0) close(ufd);
@@ -315,6 +301,8 @@ static void *accept_loop(void *arg) {
 
 JNIEXPORT void JNICALL
 Java_com_mtcproxy_app_NativeHttpBridge_raiseFdLimit(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
         rlim_t target = 65535;
@@ -332,6 +320,7 @@ Java_com_mtcproxy_app_NativeHttpBridge_startBridge(
     jstring jHost, jint upPort,
     jstring jUser, jstring jPass
 ) {
+    (void)clazz;
     if (g_running) {
         g_running = 0;
         if (g_listen_fd >= 0) {
@@ -346,6 +335,7 @@ Java_com_mtcproxy_app_NativeHttpBridge_startBridge(
     const char *pass = (*env)->GetStringUTFChars(env, jPass, NULL);
 
     strncpy(g_up_host, host ? host : "", sizeof(g_up_host) - 1);
+    g_up_host[sizeof(g_up_host) - 1] = '\0';
     g_up_port = (int)upPort;
     g_auth_b64[0] = '\0';
 
@@ -391,12 +381,14 @@ Java_com_mtcproxy_app_NativeHttpBridge_startBridge(
         return -1;
     }
     pthread_detach(g_accept_thread);
-    LOGI("Zero-Copy splice() HTTP Bridge listening on 127.0.0.1:%d -> %s:%d", local_port, g_up_host, g_up_port);
+    LOGI("Stable Max-Speed HTTP Bridge listening on 127.0.0.1:%d -> %s:%d", local_port, g_up_host, g_up_port);
     return local_port;
 }
 
 JNIEXPORT void JNICALL
 Java_com_mtcproxy_app_NativeHttpBridge_stopBridge(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
     g_running = 0;
     if (g_listen_fd >= 0) {
         shutdown(g_listen_fd, SHUT_RDWR);

@@ -20,7 +20,7 @@ class MtcQuickTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val prefs = ProxyPrefs(this)
-        if (prefs.isConnected()) {
+        if (TProxyService.isRunning) {
             val i = Intent(this, TProxyService::class.java).setAction(TProxyService.ACTION_DISCONNECT)
             startService(i)
         } else {
@@ -57,8 +57,7 @@ class MtcQuickTileService : TileService() {
 
     private fun syncTile() {
         val tile = qsTile ?: return
-        val prefs = ProxyPrefs(this)
-        val connected = prefs.isConnected()
+        val connected = TProxyService.isRunning
         tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = if (connected) "MTC Connected" else "MTC Proxy"
         tile.updateTile()

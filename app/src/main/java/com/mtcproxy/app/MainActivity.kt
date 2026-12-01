@@ -63,6 +63,7 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == Activity.RESULT_OK) {
             startSelectedProxy()
         } else {
+            btnPower.isEnabled = true
             toast("VPN permission denied")
         }
     }
@@ -77,13 +78,18 @@ class MainActivity : AppCompatActivity() {
                 TProxyService.ACTION_STATE_CHANGED -> {
                     val connected = intent.getBooleanExtra(TProxyService.EXTRA_CONNECTED, false)
                     val mode = intent.getStringExtra(TProxyService.EXTRA_MODE) ?: ""
+                    btnPower.isEnabled = true
                     if (!connected) {
                         lastTxBytes = 0L
                         lastRxBytes = 0L
+                        if (mode.isNotBlank()) {
+                            toast(mode)
+                        }
                     }
                     updateConnectionUi(connected, mode)
                 }
                 TProxyService.ACTION_STATS_UPDATE -> {
+                    if (!TProxyService.isRunning) return
                     val tx = intent.getLongExtra(TProxyService.EXTRA_TX_BYTES, 0L)
                     val rx = intent.getLongExtra(TProxyService.EXTRA_RX_BYTES, 0L)
                     val txDelta = (tx - lastTxBytes).coerceAtLeast(0L)
@@ -105,7 +111,7 @@ class MainActivity : AppCompatActivity() {
         setupRecycler()
         setupListeners()
         refreshServerList()
-        updateConnectionUi(prefs.isConnected(), prefs.getActiveModeLabel())
+        updateConnectionUi(TProxyService.isRunning, TProxyService.activeMode)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -113,12 +119,10 @@ class MainActivity : AppCompatActivity() {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        // Focus Connect button automatically for Android TV D-Pad 1-click experience
         if (BuildConfig.DEVICE_FLAVOR == "tv") {
             btnPower.requestFocus()
         }
 
-        // Silent background Auto-Update check on launch
         checkForUpdates(silentIfUpToDate = true)
     }
 
@@ -129,7 +133,8 @@ class MainActivity : AppCompatActivity() {
             addAction(TProxyService.ACTION_STATS_UPDATE)
         }
         ContextCompat.registerReceiver(this, vpnReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        updateConnectionUi(prefs.isConnected(), prefs.getActiveModeLabel())
+        btnPower.isEnabled = true
+        updateConnectionUi(TProxyService.isRunning, TProxyService.activeMode)
     }
 
     override fun onStop() {
@@ -157,12 +162,12 @@ class MainActivity : AppCompatActivity() {
     private fun setupRecycler() {
         adapter = ServerAdapter(
             onSelect = { server ->
+                val wasSelected = prefs.getSelectedServerId() == server.id
                 prefs.setSelectedServerId(server.id)
                 refreshServerList()
-                if (prefs.isConnected()) {
-                    // Quick reconnect on newly selected server
-                    disconnectProxy()
-                    btnPower.postDelayed({ prepareAndConnect() }, 450)
+                if (TProxyService.isRunning && !wasSelected) {
+                    // TProxyService cleanly stops old tunnel & starts newly selected server on vpnExecutor
+                    prepareAndConnect()
                 }
             },
             onDelete = { server ->
@@ -181,16 +186,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        // 1-Click Tap Connect & Disconnect
+        // 1-Click Tap Connect & Disconnect using live single-process state
         btnPower.setOnClickListener {
-            if (prefs.isConnected()) {
+            if (TProxyService.isRunning) {
                 disconnectProxy()
             } else {
                 prepareAndConnect()
             }
         }
 
-        // 1-Click Add Server via Clipboard CLI Command (with dialog fallback)
         btnOneClickCli.setOnClickListener {
             val clipText = readClipboard()
             val parsed = if (clipText.isNotBlank()) CliProxyParser.parseAll(clipText) else emptyList()
@@ -201,22 +205,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Long-press always opens CLI paste box (handy on Android TV too)
         btnOneClickCli.setOnLongClickListener {
             showCliPasteDialog()
             true
         }
 
-        // Manual Add Server (IP, Port, Username, Password, Protocol)
         btnAddManual.setOnClickListener { showManualAddDialog() }
-
-        // Test TCP Ping on all servers
         btnPingAll.setOnClickListener { pingAllServers() }
-
-        // Manual Update Check
         btnCheckUpdate.setOnClickListener { checkForUpdates(silentIfUpToDate = false) }
-
-        // Battery Optimization Exemption (prevents HyperOS/Doze speed throttling)
         btnBatteryOpt.setOnClickListener { requestIgnoreBatteryOptimization() }
     }
 
@@ -236,7 +232,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun startSelectedProxy() {
         val server = prefs.getSelectedServer() ?: return
-        tvStatus.text = "Connecting..."
+        btnPower.isEnabled = false
+        btnPower.text = "CONNECTING..."
+        tvStatus.text = "CONNECTING..."
+        lastTxBytes = 0L
+        lastRxBytes = 0L
+
         val intent = Intent(this, TProxyService::class.java).apply {
             action = TProxyService.ACTION_CONNECT
             putExtra(TProxyService.EXTRA_HOST, server.host)
@@ -250,12 +251,20 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(intent)
         }
+        // Safety fallback so button never stays disabled
+        btnPower.postDelayed({ btnPower.isEnabled = true }, 4000)
     }
 
     private fun disconnectProxy() {
+        btnPower.isEnabled = false
+        btnPower.text = "DISCONNECTING..."
+        tvStatus.text = "DISCONNECTING..."
         val intent = Intent(this, TProxyService::class.java).setAction(TProxyService.ACTION_DISCONNECT)
         startService(intent)
-        updateConnectionUi(false, "")
+        btnPower.postDelayed({
+            btnPower.isEnabled = true
+            updateConnectionUi(TProxyService.isRunning, TProxyService.activeMode)
+        }, 1500)
     }
 
     private fun updateConnectionUi(connected: Boolean, mode: String) {
@@ -287,7 +296,7 @@ class MainActivity : AppCompatActivity() {
         }
         adapter.submit(list, selected)
         tvEmptyServers.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-        updateConnectionUi(prefs.isConnected(), prefs.getActiveModeLabel())
+        updateConnectionUi(TProxyService.isRunning, TProxyService.activeMode)
     }
 
     private fun readClipboard(): String {
