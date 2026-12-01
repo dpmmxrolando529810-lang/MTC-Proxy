@@ -1,0 +1,374 @@
+package com.mtcproxy.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.IpPrefix
+import android.net.VpnService
+import android.net.wifi.WifiManager
+import java.net.InetAddress
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import java.io.File
+import java.io.FileOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+/**
+ * 100% Native Max-Speed VPN Service (runs in separate :vpn process).
+ *  - Direct Pure C JNI (hev-socks5-tunnel, MTU 8500, Zero-GC) for SOCKS5
+ *  - Automatic Smart Protocol Probe -> Pure C Native HTTP CONNECT Bridge fallback
+ *  - RLIMIT_NOFILE raised + UDP DNS timeout tuned + setMetered(false)
+ */
+class TProxyService : VpnService() {
+
+    private external fun TProxyStartService(configPath: String, fd: Int): Boolean
+    private external fun TProxyStopService(): Boolean
+    private external fun TProxyIsRunning(): Boolean
+    private external fun TProxyGetStats(): LongArray
+
+    private var tunFd: ParcelFileDescriptor? = null
+    private var usingHttpBridge = false
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val statsScheduler = Executors.newSingleThreadScheduledExecutor()
+    private var statsTask: ScheduledFuture<*>? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_DISCONNECT -> {
+                stopVpnTunnel()
+                return START_NOT_STICKY
+            }
+            else -> {
+                val host = intent?.getStringExtra(EXTRA_HOST)
+                val port = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
+                val user = intent?.getStringExtra(EXTRA_USER) ?: ""
+                val pass = intent?.getStringExtra(EXTRA_PASS) ?: ""
+                val protoName = intent?.getStringExtra(EXTRA_PROTOCOL) ?: ProxyProtocol.AUTO.name
+                val protocol = runCatching { ProxyProtocol.valueOf(protoName) }
+                    .getOrDefault(ProxyProtocol.AUTO)
+
+                if (!host.isNullOrBlank() && port in 1..65535) {
+                    Thread {
+                        startVpnTunnel(host, port, user, pass, protocol)
+                    }.start()
+                } else {
+                    val saved = ProxyPrefs(this).getSelectedServer()
+                    if (saved != null) {
+                        Thread {
+                            startVpnTunnel(saved.host, saved.port, saved.username, saved.password, saved.protocol)
+                        }.start()
+                    } else {
+                        stopSelf()
+                    }
+                }
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onRevoke() {
+        stopVpnTunnel()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        statsTask?.cancel(true)
+        statsScheduler.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun probeSocks5Support(host: String, port: Int): Boolean {
+        return try {
+            Socket().use { s ->
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(host, port), 1500)
+                s.soTimeout = 1500
+                // SOCKS5 greeting: version 5, 2 methods (no-auth 0x00, user/pass 0x02)
+                s.getOutputStream().write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+                s.getOutputStream().flush()
+                val resp = ByteArray(2)
+                val read = s.getInputStream().read(resp)
+                read == 2 && resp[0] == 0x05.toByte() && resp[1] != 0xFF.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startVpnTunnel(
+        host: String,
+        port: Int,
+        user: String,
+        pass: String,
+        protocol: ProxyProtocol
+    ) {
+        if (tunFd != null) return
+
+        // Raise RLIMIT_NOFILE in native C to prevent FD exhaustion on heavy traffic
+        NativeHttpBridge.raiseFdLimit()
+
+        val useDirectSocks5 = when (protocol) {
+            ProxyProtocol.SOCKS5 -> true
+            ProxyProtocol.HTTP -> false
+            ProxyProtocol.AUTO -> probeSocks5Support(host, port)
+        }
+
+        val targetHost: String
+        val targetPort: Int
+        val targetUser: String
+        val targetPass: String
+        val modeLabel: String
+
+        if (useDirectSocks5) {
+            usingHttpBridge = false
+            targetHost = host
+            targetPort = port
+            targetUser = user
+            targetPass = pass
+            modeLabel = "SOCKS5 Direct C (Max Speed)"
+        } else {
+            val bridgePort = NativeHttpBridge.startBridge(host, port, user, pass)
+            if (bridgePort <= 0) {
+                broadcastState(false, "HTTP Bridge Failed")
+                stopSelf()
+                return
+            }
+            usingHttpBridge = true
+            targetHost = "127.0.0.1"
+            targetPort = bridgePort
+            targetUser = ""
+            targetPass = ""
+            modeLabel = "HTTP Zero-Copy splice() C (Max Speed)"
+        }
+
+        val builder = Builder()
+            .setSession("MTC Proxy")
+            .setBlocking(false)
+            .setMtu(TUN_MTU)
+            .addAddress("198.18.0.1", 32)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("198.18.0.2")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            builder.setUnderlyingNetworks(null)
+        }
+        // Exclude private LAN subnets on Android 13+ (API 33) so local Wi-Fi traffic bypasses TUN
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                builder.excludeRoute(IpPrefix(InetAddress.getByName("10.0.0.0"), 8))
+                builder.excludeRoute(IpPrefix(InetAddress.getByName("172.16.0.0"), 12))
+                builder.excludeRoute(IpPrefix(InetAddress.getByName("192.168.0.0"), 16))
+            }
+        }
+
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: Exception) {
+        }
+
+        val pfd = builder.establish()
+        if (pfd == null) {
+            if (usingHttpBridge) NativeHttpBridge.stopBridge()
+            broadcastState(false, "VPN Permission Denied")
+            stopSelf()
+            return
+        }
+        tunFd = pfd
+
+        val confFile = File(cacheDir, "mtc_tproxy.conf")
+        val conf = buildString {
+            appendLine("misc:")
+            appendLine("  task-stack-size: 163840")
+            appendLine("  tcp-buffer-size: 262144")
+            appendLine("  connect-timeout: 5000")
+            appendLine("  tcp-read-write-timeout: 60000")
+            appendLine("  udp-read-write-timeout: 30000")
+            appendLine("  limit-nofile: 65535")
+            appendLine("tunnel:")
+            appendLine("  mtu: $TUN_MTU")
+            appendLine("  icmp: 'reply'")
+            appendLine("socks5:")
+            appendLine("  port: $targetPort")
+            appendLine("  address: '$targetHost'")
+            appendLine("  udp: 'udp'")
+            if (targetUser.isNotEmpty() && targetPass.isNotEmpty()) {
+                appendLine("  username: '$targetUser'")
+                appendLine("  password: '$targetPass'")
+            }
+            appendLine("mapdns:")
+            appendLine("  address: 198.18.0.2")
+            appendLine("  port: 53")
+            appendLine("  network: 240.0.0.0")
+            appendLine("  netmask: 240.0.0.0")
+            appendLine("  cache-size: 10000")
+        }
+
+        try {
+            FileOutputStream(confFile, false).use { it.write(conf.toByteArray()) }
+        } catch (_: Exception) {
+            stopVpnTunnel()
+            return
+        }
+
+        // Keep Wi-Fi radio out of power-save sleep for sustained peak throughput
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(lockMode, "MtcProxy:HighPerfWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        TProxyStartService(confFile.absolutePath, pfd.fd)
+
+        val prefs = ProxyPrefs(this)
+        prefs.setConnected(true)
+        prefs.setActiveModeLabel(modeLabel)
+        startForegroundNotification(host, modeLabel)
+        broadcastState(true, modeLabel)
+        MtcQuickTileService.requestUpdate(this)
+
+        // Periodically publish real-time TX/RX bytes to UI
+        statsTask = statsScheduler.scheduleAtFixedRate({
+            runCatching {
+                val stats = TProxyGetStats()
+                if (stats.size >= 4) {
+                    val txBytes = stats[1]
+                    val rxBytes = stats[3]
+                    prefs.setLastStats(txBytes, rxBytes)
+                    val i = Intent(ACTION_STATS_UPDATE).apply {
+                        setPackage(packageName)
+                        putExtra(EXTRA_TX_BYTES, txBytes)
+                        putExtra(EXTRA_RX_BYTES, rxBytes)
+                    }
+                    sendBroadcast(i)
+                }
+            }
+        }, 1, 1, TimeUnit.SECONDS)
+    }
+
+    private fun stopVpnTunnel() {
+        statsTask?.cancel(true)
+        val prefs = ProxyPrefs(this)
+        prefs.setConnected(false)
+        prefs.setActiveModeLabel("")
+        prefs.setLastStats(0L, 0L)
+        broadcastState(false, "")
+        MtcQuickTileService.requestUpdate(this)
+
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
+
+        if (tunFd != null) {
+            runCatching { TProxyStopService() }
+            if (usingHttpBridge) {
+                runCatching { NativeHttpBridge.stopBridge() }
+                usingHttpBridge = false
+            }
+            runCatching { tunFd?.close() }
+            tunFd = null
+        }
+
+        stopSelf()
+        System.exit(0)
+    }
+
+    private fun broadcastState(connected: Boolean, mode: String) {
+        val intent = Intent(ACTION_STATE_CHANGED).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_CONNECTED, connected)
+            putExtra(EXTRA_MODE, mode)
+        }
+        sendBroadcast(intent)
+    }
+
+    private fun startForegroundNotification(host: String, mode: String) {
+        val channelId = "mtc_proxy_vpn"
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                channelId,
+                "MTC Proxy Active Tunnel",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(ch)
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val disconnectIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, TProxyService::class.java).setAction(ACTION_DISCONNECT),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notify: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("MTC Proxy Connected • $host")
+            .setContentText(mode)
+            .setSmallIcon(R.drawable.ic_vpn_key)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Disconnect", disconnectIntent)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1, notify, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, notify)
+        }
+    }
+
+    companion object {
+        init {
+            System.loadLibrary("hev-socks5-tunnel")
+        }
+
+        const val TUN_MTU = 8500
+        const val ACTION_CONNECT = "com.mtcproxy.app.CONNECT"
+        const val ACTION_DISCONNECT = "com.mtcproxy.app.DISCONNECT"
+        const val ACTION_STATE_CHANGED = "com.mtcproxy.app.STATE_CHANGED"
+        const val ACTION_STATS_UPDATE = "com.mtcproxy.app.STATS_UPDATE"
+
+        const val EXTRA_HOST = "host"
+        const val EXTRA_PORT = "port"
+        const val EXTRA_USER = "user"
+        const val EXTRA_PASS = "pass"
+        const val EXTRA_PROTOCOL = "protocol"
+        const val EXTRA_CONNECTED = "connected"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_TX_BYTES = "tx_bytes"
+        const val EXTRA_RX_BYTES = "rx_bytes"
+    }
+}

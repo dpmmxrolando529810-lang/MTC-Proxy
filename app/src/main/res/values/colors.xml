@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mtc_bg">#0B1120</color>
+    <color name="mtc_surface">#162032</color>
+    <color name="mtc_border">#283548</color>
+    <color name="mtc_text">#F8FAFC</color>
+    <color name="mtc_muted">#94A3B8</color>
+    <color name="mtc_accent">#2563EB</color>
+    <color name="mtc_connected">#10B981</color>
+    <color name="mtc_danger">#EF4444</color>
+</resources>

@@ -1,0 +1,2 @@
+-keep class com.mtcproxy.app.TProxyService { *; }
+-keep class com.mtcproxy.app.NativeHttpBridge { *; }

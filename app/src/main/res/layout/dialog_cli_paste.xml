@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Paste ProxyPorts CLI Command (curl -v -x http://user:pass@ip:port ...), socks5:// URL, or ip:port:user:pass:"
+        android:textSize="13sp"
+        android:layout_marginBottom="10dp" />
+
+    <EditText
+        android:id="@+id/etCliCommand"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minLines="3"
+        android:gravity="top|start"
+        android:hint="$ curl -v -x http://user:pass@ip:port https://ipv4.icanhazip.com"
+        android:inputType="textMultiLine|textNoSuggestions" />
+</LinearLayout>
