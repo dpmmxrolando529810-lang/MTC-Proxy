@@ -37,6 +37,7 @@ class TProxyService : VpnService() {
 
     private var tunFd: ParcelFileDescriptor? = null
     private var usingHttpBridge = false
+    private var usingCfWssBridge = false
     private var wifiLock: WifiManager.WifiLock? = null
     private val statsScheduler = Executors.newSingleThreadScheduledExecutor()
     private var statsTask: ScheduledFuture<*>? = null
@@ -116,38 +117,55 @@ class TProxyService : VpnService() {
         // Raise RLIMIT_NOFILE in native C to prevent FD exhaustion on heavy traffic
         NativeHttpBridge.raiseFdLimit()
 
-        val useDirectSocks5 = when (protocol) {
-            ProxyProtocol.SOCKS5 -> true
-            ProxyProtocol.HTTP -> false
-            ProxyProtocol.AUTO -> probeSocks5Support(host, port)
-        }
-
         val targetHost: String
         val targetPort: Int
         val targetUser: String
         val targetPass: String
         val modeLabel: String
 
-        if (useDirectSocks5) {
-            usingHttpBridge = false
-            targetHost = host
-            targetPort = port
-            targetUser = user
-            targetPass = pass
-            modeLabel = "SOCKS5 Direct C (Max Speed)"
-        } else {
-            val bridgePort = NativeHttpBridge.startBridge(host, port, user, pass)
-            if (bridgePort <= 0) {
-                broadcastState(false, "HTTP Bridge Failed")
+        if (protocol == ProxyProtocol.CF_WSS) {
+            val cfPort = CfWssBridge.start(host, port, user)
+            if (cfPort <= 0) {
+                broadcastState(false, "CF WSS Bridge Failed")
                 stopSelf()
                 return
             }
-            usingHttpBridge = true
+            usingCfWssBridge = true
+            usingHttpBridge = false
             targetHost = "127.0.0.1"
-            targetPort = bridgePort
+            targetPort = cfPort
             targetUser = ""
             targetPass = ""
-            modeLabel = "HTTP Zero-Copy splice() C (Max Speed)"
+            modeLabel = "CF TLS 443 Relay (Mobile DPI Bypass)"
+        } else {
+            val useDirectSocks5 = when (protocol) {
+                ProxyProtocol.SOCKS5 -> true
+                ProxyProtocol.HTTP -> false
+                else -> probeSocks5Support(host, port)
+            }
+            if (useDirectSocks5) {
+                usingHttpBridge = false
+                usingCfWssBridge = false
+                targetHost = host
+                targetPort = port
+                targetUser = user
+                targetPass = pass
+                modeLabel = "SOCKS5 Direct C (Max Speed)"
+            } else {
+                val bridgePort = NativeHttpBridge.startBridge(host, port, user, pass)
+                if (bridgePort <= 0) {
+                    broadcastState(false, "HTTP Bridge Failed")
+                    stopSelf()
+                    return
+                }
+                usingHttpBridge = true
+                usingCfWssBridge = false
+                targetHost = "127.0.0.1"
+                targetPort = bridgePort
+                targetUser = ""
+                targetPass = ""
+                modeLabel = "HTTP Zero-Copy splice() C (Max Speed)"
+            }
         }
 
         val builder = Builder()
@@ -290,6 +308,10 @@ class TProxyService : VpnService() {
             if (usingHttpBridge) {
                 runCatching { NativeHttpBridge.stopBridge() }
                 usingHttpBridge = false
+            }
+            if (usingCfWssBridge) {
+                runCatching { CfWssBridge.stop() }
+                usingCfWssBridge = false
             }
             runCatching { tunFd?.close() }
             tunFd = null

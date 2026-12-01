@@ -7,7 +7,8 @@ import java.util.UUID
 enum class ProxyProtocol(val label: String) {
     AUTO("Auto (Max Speed)"),
     SOCKS5("SOCKS5 (Direct C)"),
-    HTTP("HTTP (Native C)")
+    HTTP("HTTP (Native C)"),
+    CF_WSS("CF TLS 443 (Mobile DPI Bypass)")
 }
 
 data class ProxyServer(
