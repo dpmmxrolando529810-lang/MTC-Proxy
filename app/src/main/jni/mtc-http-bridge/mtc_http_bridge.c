@@ -1,6 +1,7 @@
 /*
- * MTC Proxy — Ultra-Fast Pure C Local SOCKS5 -> HTTP CONNECT Bridge (v3 Stable Max-Speed)
- * - Clean 64KB poll() + recv()/send() bidirectional relay (zero splice() EAGAIN/SELinux drops!)
+ * MTC Proxy — Ultra-Fast Pure C Local SOCKS5 -> HTTP CONNECT Bridge (v5 Half-Close + Base64 Fix)
+ * - Verified RFC 4648 Base64 encoder for Proxy-Authorization: Basic
+ * - Full-duplex half-close-safe 64KB poll() + recv()/send() bidirectional relay
  * - 512KB SO_RCVBUF / SO_SNDBUF + TCP_NODELAY + TCP_QUICKACK
  * - Instant SOCKS5 UDP_ASSOCIATE rejection (eliminates 1-3s QUIC/UDP 443 hang on HTTP proxies)
  * - RLIMIT_NOFILE raised to 65535
@@ -64,11 +65,11 @@ static void base64_encode(const unsigned char *in, size_t len, char *out, size_t
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t i = 0, j = 0;
     while (i < len && j + 4 < out_max) {
-        uint32_t a = i < len ? in[i++] : 0;
-        uint32_t b = i < len ? in[i++] : 0;
-        uint32_t c = i < len ? in[i++] : 0;
+        size_t rem = len - i;
+        uint32_t a = in[i++];
+        uint32_t b = (rem > 1) ? in[i++] : 0;
+        uint32_t c = (rem > 2) ? in[i++] : 0;
         uint32_t triple = (a << 16) | (b << 8) | c;
-        size_t rem = len - (i - 3);
         out[j++] = tbl[(triple >> 18) & 0x3F];
         out[j++] = tbl[(triple >> 12) & 0x3F];
         out[j++] = (rem > 1) ? tbl[(triple >> 6) & 0x3F] : '=';
@@ -132,13 +133,18 @@ static void relay_loop(int cfd, int ufd) {
     set_socket_timeout(cfd, 0);
     set_socket_timeout(ufd, 0);
 
+    int c_eof = 0;
+    int u_eof = 0;
     struct pollfd pfds[2];
-    pfds[0].fd = cfd;
-    pfds[0].events = POLLIN;
-    pfds[1].fd = ufd;
-    pfds[1].events = POLLIN;
 
-    while (g_running) {
+    while (g_running && !(c_eof && u_eof)) {
+        pfds[0].fd = c_eof ? -1 : cfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = u_eof ? -1 : ufd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
         int rc = poll(pfds, 2, 120000);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -146,22 +152,24 @@ static void relay_loop(int cfd, int ufd) {
         }
         if (rc == 0) break; /* 2-minute idle timeout */
 
-        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+        if (!c_eof && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
             ssize_t n = recv(cfd, buf, RELAY_BUF_SIZE, 0);
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
                 /* transient */
             } else if (n <= 0) {
-                break;
+                c_eof = 1;
+                shutdown(ufd, SHUT_WR);
             } else if (write_all(ufd, buf, (size_t)n) < 0) {
                 break;
             }
         }
-        if (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
+        if (!u_eof && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
             ssize_t n = recv(ufd, buf, RELAY_BUF_SIZE, 0);
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
                 /* transient */
             } else if (n <= 0) {
-                break;
+                u_eof = 1;
+                shutdown(cfd, SHUT_WR);
             } else if (write_all(cfd, buf, (size_t)n) < 0) {
                 break;
             }
@@ -264,7 +272,7 @@ static void *client_worker(void *arg) {
         goto done;
     }
 
-    /* 5. SOCKS5 Success & Fast 64KB Bidirectional Relay */
+    /* 5. SOCKS5 Success & Fast 64KB Half-Close-Safe Bidirectional Relay */
     uint8_t ok_rep[10] = {0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
     if (write_all(cfd, ok_rep, 10) < 0) goto done;
 

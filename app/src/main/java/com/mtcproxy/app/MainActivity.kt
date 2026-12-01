@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Base64
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.ArrayAdapter
@@ -166,7 +167,6 @@ class MainActivity : AppCompatActivity() {
                 prefs.setSelectedServerId(server.id)
                 refreshServerList()
                 if (TProxyService.isRunning && !wasSelected) {
-                    // TProxyService cleanly stops old tunnel & starts newly selected server on vpnExecutor
                     prepareAndConnect()
                 }
             },
@@ -186,7 +186,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        // 1-Click Tap Connect & Disconnect using live single-process state
         btnPower.setOnClickListener {
             if (TProxyService.isRunning) {
                 disconnectProxy()
@@ -251,7 +250,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(intent)
         }
-        // Safety fallback so button never stays disabled
         btnPower.postDelayed({ btnPower.isEnabled = true }, 4000)
     }
 
@@ -390,8 +388,10 @@ class MainActivity : AppCompatActivity() {
             toast("No servers to ping")
             return
         }
-        toast("Testing server latency...")
+        toast("Testing latency & proxy handshake...")
+        val selectedId = prefs.getSelectedServerId()
         lifecycleScope.launch {
+            var selectedDiag = ""
             val updated = withContext(Dispatchers.IO) {
                 servers.map { srv ->
                     val start = System.currentTimeMillis()
@@ -401,13 +401,40 @@ class MainActivity : AppCompatActivity() {
                         }
                         (System.currentTimeMillis() - start).toInt()
                     }.getOrDefault(-1)
+                    if (srv.id == selectedId && srv.protocol != ProxyProtocol.CF_WSS) {
+                        selectedDiag = testHttpConnectHandshake(srv)
+                    }
                     srv.copy(latencyMs = ms)
                 }.sortedBy { if (it.latencyMs < 0) Int.MAX_VALUE else it.latencyMs }
             }
             prefs.saveServers(updated)
             refreshServerList()
-            toast("Ping complete")
+            toast(if (selectedDiag.isNotBlank()) selectedDiag else "Ping complete")
         }
+    }
+
+    private fun testHttpConnectHandshake(srv: ProxyServer): String {
+        return runCatching {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(srv.host, srv.port), 2500)
+                s.soTimeout = 2500
+                val authHeader = if (srv.username.isNotBlank()) {
+                    val b64 = Base64.encodeToString(
+                        "${srv.username}:${srv.password}".toByteArray(Charsets.UTF_8),
+                        Base64.NO_WRAP
+                    )
+                    "Proxy-Authorization: Basic $b64\r\n"
+                } else ""
+                val req = "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n${authHeader}Proxy-Connection: Keep-Alive\r\n\r\n"
+                s.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                s.getOutputStream().flush()
+                val buf = ByteArray(512)
+                val n = s.getInputStream().read(buf)
+                if (n <= 0) return "Proxy closed connection (Blocked/ISP Reset)"
+                val statusLine = String(buf, 0, n, Charsets.UTF_8).lineSequence().firstOrNull().orEmpty()
+                if (statusLine.contains(" 200")) "Proxy OK: $statusLine" else "Proxy Error: $statusLine"
+            }
+        }.getOrElse { "Proxy Unreachable: ${it.javaClass.simpleName}" }
     }
 
     private fun checkForUpdates(silentIfUpToDate: Boolean) {

@@ -25,7 +25,8 @@ import java.util.concurrent.TimeUnit
 /**
  * 100% Native Max-Speed VPN Service (single-process for instant zero-desync Connect/Disconnect).
  *  - Direct Pure C JNI (hev-socks5-tunnel, MTU 8500, Zero-GC) for SOCKS5
- *  - Automatic Smart Protocol Probe -> Pure C Stable 64KB HTTP CONNECT Bridge fallback
+ *  - Smart Protocol Probe: verifies SOCKS5 + UDP ASSOCIATE vs HTTP CONNECT
+ *  - Prevents IPv6/DNS leaks on Wi-Fi by capturing ::/0 into TUN
  *  - CF / Railway / Back4App TLS 443 WebSocket Relay for Mobile Data DPI Bypass
  */
 class TProxyService : VpnService() {
@@ -85,11 +86,9 @@ class TProxyService : VpnService() {
                     targetProto = saved.protocol
                 }
 
-                // Always satisfy Android 12+ startForegroundService() 5s requirement immediately
                 startForegroundNotification(targetHost, "Connecting...")
 
                 vpnExecutor.execute {
-                    // If already connected (e.g. switching servers), cleanly stop previous tunnel first
                     if (tunFd != null || isRunning) {
                         stopVpnTunnelInternal(stopServiceAfter = false)
                     }
@@ -116,21 +115,53 @@ class TProxyService : VpnService() {
         super.onDestroy()
     }
 
-    private fun probeSocks5Support(host: String, port: Int): Boolean {
+    private data class Socks5Probe(val tcpOk: Boolean, val udpOk: Boolean)
+
+    private fun probeSocks5Support(host: String, port: Int, user: String, pass: String): Socks5Probe {
         return try {
             Socket().use { s ->
                 s.tcpNoDelay = true
-                s.connect(InetSocketAddress(host, port), 1500)
-                s.soTimeout = 1500
-                // SOCKS5 greeting: version 5, 2 methods (no-auth 0x00, user/pass 0x02)
-                s.getOutputStream().write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-                s.getOutputStream().flush()
+                s.connect(InetSocketAddress(host, port), 1800)
+                s.soTimeout = 1800
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+
+                // Greeting: version 5, 2 methods (no-auth 0x00, user/pass 0x02)
+                out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+                out.flush()
                 val resp = ByteArray(2)
-                val read = s.getInputStream().read(resp)
-                read == 2 && resp[0] == 0x05.toByte() && resp[1] != 0xFF.toByte()
+                if (inp.read(resp) != 2 || resp[0] != 0x05.toByte() || resp[1] == 0xFF.toByte()) {
+                    return Socks5Probe(tcpOk = false, udpOk = false)
+                }
+
+                // Authenticate if server selected 0x02
+                if (resp[1] == 0x02.toByte()) {
+                    val uBytes = user.toByteArray(Charsets.UTF_8)
+                    val pBytes = pass.toByteArray(Charsets.UTF_8)
+                    val authPkt = ByteArray(3 + uBytes.size + pBytes.size)
+                    authPkt[0] = 0x01
+                    authPkt[1] = uBytes.size.toByte()
+                    System.arraycopy(uBytes, 0, authPkt, 2, uBytes.size)
+                    authPkt[2 + uBytes.size] = pBytes.size.toByte()
+                    System.arraycopy(pBytes, 0, authPkt, 3 + uBytes.size, pBytes.size)
+                    out.write(authPkt)
+                    out.flush()
+                    val aResp = ByteArray(2)
+                    if (inp.read(aResp) != 2 || aResp[1] != 0x00.toByte()) {
+                        return Socks5Probe(tcpOk = false, udpOk = false)
+                    }
+                }
+
+                // Test UDP ASSOCIATE support (0x03) so QUIC/UDP-443 never blackholes
+                out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                val uResp = ByteArray(10)
+                val uRead = inp.read(uResp)
+                val udpOk = uRead >= 4 && uResp[0] == 0x05.toByte() && uResp[1] == 0x00.toByte()
+                Socks5Probe(tcpOk = true, udpOk = udpOk)
             }
         } catch (_: Exception) {
-            false
+            Socks5Probe(tcpOk = false, udpOk = false)
         }
     }
 
@@ -148,6 +179,7 @@ class TProxyService : VpnService() {
         val targetUser: String
         val targetPass: String
         val modeLabel: String
+        var socks5UdpMode = "udp"
 
         if (protocol == ProxyProtocol.CF_WSS) {
             val cfPort = CfWssBridge.start(host, port, user)
@@ -163,19 +195,24 @@ class TProxyService : VpnService() {
             targetPass = ""
             modeLabel = "TLS 443 Relay (Mobile DPI Bypass)"
         } else {
-            val useDirectSocks5 = when (protocol) {
-                ProxyProtocol.SOCKS5 -> true
-                ProxyProtocol.HTTP -> false
-                else -> probeSocks5Support(host, port)
+            val probe = when (protocol) {
+                ProxyProtocol.SOCKS5 -> probeSocks5Support(host, port, user, pass).let {
+                    if (it.tcpOk) it else Socks5Probe(tcpOk = true, udpOk = false)
+                }
+                ProxyProtocol.HTTP -> Socks5Probe(tcpOk = false, udpOk = false)
+                else -> probeSocks5Support(host, port, user, pass)
             }
-            if (useDirectSocks5) {
+
+            if (probe.tcpOk) {
                 usingHttpBridge = false
                 usingCfWssBridge = false
                 targetHost = host
                 targetPort = port
                 targetUser = user
                 targetPass = pass
-                modeLabel = "SOCKS5 Direct C (Max Speed)"
+                // Only use UDP ASSOCIATE if server actually supports it; otherwise force instant TCP fallback
+                socks5UdpMode = if (probe.udpOk) "udp" else "tcp"
+                modeLabel = if (probe.udpOk) "SOCKS5 Direct C (UDP+TCP)" else "SOCKS5 Direct C (TCP Fast)"
             } else {
                 val bridgePort = NativeHttpBridge.startBridge(host, port, user, pass)
                 if (bridgePort <= 0) {
@@ -198,6 +235,9 @@ class TProxyService : VpnService() {
             .setMtu(TUN_MTU)
             .addAddress("198.18.0.1", 32)
             .addRoute("0.0.0.0", 0)
+            // Capture IPv6 so Wi-Fi IPv6/DNS cannot leak or hang apps outside the proxy tunnel
+            .addAddress("fc00::1", 128)
+            .addRoute("::", 0)
             .addDnsServer("198.18.0.2")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -249,10 +289,10 @@ class TProxyService : VpnService() {
             appendLine("socks5:")
             appendLine("  port: $targetPort")
             appendLine("  address: '$targetHost'")
-            appendLine("  udp: 'udp'")
+            appendLine("  udp: '$socks5UdpMode'")
             if (targetUser.isNotEmpty() && targetPass.isNotEmpty()) {
-                appendLine("  username: '$targetUser'")
-                appendLine("  password: '$targetPass'")
+                appendLine("  username: '${targetUser.replace("'", "''")}'")
+                appendLine("  password: '${targetPass.replace("'", "''")}'")
             }
             appendLine("mapdns:")
             appendLine("  address: 198.18.0.2")
